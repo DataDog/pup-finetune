@@ -108,7 +108,7 @@ def _reject_json_constant(constant: str) -> NoReturn:
     raise _NonStandardJSONError(f"{constant} is not a JSON value")
 
 
-def _require_finite(value: dict[str, Any]) -> dict[str, Any]:
+def _require_finite[T](value: T) -> T:
     """Reject a NaN or infinite float anywhere in ``value``: JSON cannot represent one.
 
     Left in, it would be written out as ``null`` (or fail to serialize at all).
@@ -302,10 +302,16 @@ class SourceRef(BaseModel):
     start_ns: int | None = None
     evaluations: dict[str, Any] = Field(default_factory=dict)
     tags: list[str] = Field(default_factory=list)
+    annotations: list[dict[str, Any]] = Field(default_factory=list)
 
     @field_validator("evaluations")
     @classmethod
     def _evaluations_are_finite(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return _require_finite(value)
+
+    @field_validator("annotations")
+    @classmethod
+    def _annotations_are_finite(cls, value: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return _require_finite(value)
 
     @field_validator("start_ns", mode="before")

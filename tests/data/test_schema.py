@@ -274,6 +274,11 @@ def test_non_finite_numbers_in_parameters_and_evaluations_are_invalid_rows(numbe
         validate_row(row(USER, ANSWER, source=source))
     assert info.value.code == RowErrorCode.INVALID_ROW
     assert "evaluations: score is" in info.value.detail
+    ann_source = {"annotations": [{"labels": {"score": {"value": number}}}]}
+    with pytest.raises(RowError) as info:
+        validate_row(row(USER, ANSWER, source=ann_source))
+    assert info.value.code == RowErrorCode.INVALID_ROW
+    assert "annotations: [0].labels.score.value is" in info.value.detail
 
 
 LONE = "\ud800"  # What JSON's "\ud800" escape decodes to; UTF-8 cannot encode it.
@@ -312,6 +317,16 @@ SURROGATE = "has a lone surrogate (U+D800); UTF-8 cannot encode it"
         ),
         pytest.param(
             row(USER, ANSWER, source={"tags": [LONE]}), f"source.tags[0] {SURROGATE}", id="tag"
+        ),
+        pytest.param(
+            row(USER, ANSWER, source={"annotations": [{"labels": {"note": {"value": LONE}}}]}),
+            f"source.annotations[0].labels.note.value {SURROGATE}",
+            id="annotation-value",
+        ),
+        pytest.param(
+            row(USER, ANSWER, source={"annotations": [{f"bad{LONE}": 1}]}),
+            f"the key source.annotations[0].bad\\ud800 {SURROGATE}",
+            id="annotation-key",
         ),
         # Pydantic itself rejects a lone surrogate in a length-constrained string.
         pytest.param(
@@ -427,6 +442,7 @@ def test_defaults_for_an_imported_row() -> None:
     assert validated.source.trace_id is None
     assert validated.source.evaluations == {}
     assert validated.source.tags == []
+    assert validated.source.annotations == []
     assert validated.messages[1].weight is None
 
 

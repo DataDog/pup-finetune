@@ -19,7 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -116,11 +116,14 @@ def describe_row(
     """``row`` in brief, for a person or an agent to read: :func:`row_summary`, its split
     and its label."""
     label = labels.get(row.id)
-    return {
+    described: dict[str, Any] = {
         **row_summary(row),
         "split": split,
         "label": "none" if label is None else "keep" if label.keep else "drop",
     }
+    if row.source.annotations:
+        described["annotations"] = _annotation_brief(row.source.annotations)
+    return described
 
 
 def row_summary(row: TrainingRow) -> dict[str, Any]:
@@ -207,6 +210,8 @@ def _review_row(
     ]
     if row.source.trace_id:
         facts.append(f"- Trace: {_code(row.source.trace_id)}")
+    if row.source.annotations:
+        facts.append(_annotations_fact(row.source.annotations))
     parts = ["---", f"## {index}. {_code(row.id)}", "\n".join(facts)]
     names = {call.id: call.function.name for m in row.messages for call in m.tool_calls or ()}
     for position, message in enumerate(row.messages):
@@ -298,6 +303,78 @@ def _fenced(text: str, info: str) -> str:
     fence = "`" * max(3, longest + 1)
     body = text.rstrip("\n")
     return f"{fence}{info}\n{body}\n{fence}"
+
+
+def _clean_text(value: Any) -> str:
+    return " ".join(str(value).split()) if value is not None else ""
+
+
+def _annotation_brief(annotations: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    briefs: list[dict[str, Any]] = []
+    for ann in annotations:
+        entry: dict[str, Any] = {}
+        if queue := _clean_text(ann.get("queue_name")) or _clean_text(ann.get("queue_id")):
+            entry["queue"] = queue
+        raw_labels = ann.get("labels")
+        if isinstance(raw_labels, Mapping):
+            labels: dict[str, Any] = {}
+            for name, item in raw_labels.items():
+                if isinstance(item, Mapping):
+                    summary: dict[str, Any] = {"value": _brief_value(item.get("value"))}
+                    if assessment := _clean_text(item.get("assessment")):
+                        summary["assessment"] = assessment
+                    if reasoning := _clean_text(item.get("reasoning")):
+                        summary["reasoning"] = truncate(reasoning)
+                    labels[str(name)] = summary
+                else:
+                    labels[str(name)] = _brief_value(item)
+            entry["labels"] = labels
+        briefs.append(entry)
+    return briefs
+
+
+def _brief_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return truncate(value)
+    if isinstance(value, list):
+        return [truncate(item) if isinstance(item, str) else item for item in value]
+    return value
+
+
+def _annotations_fact(annotations: Sequence[Mapping[str, Any]]) -> str:
+    rendered = [_format_annotation(ann) for ann in annotations]
+    if len(rendered) == 1:
+        return f"- Annotations: {rendered[0]}"
+    return "- Annotations:\n" + "\n".join(f"  - {line}" for line in rendered)
+
+
+def _format_annotation(ann: Mapping[str, Any]) -> str:
+    parts: list[str] = []
+    raw_labels = ann.get("labels")
+    if isinstance(raw_labels, Mapping):
+        for name, item in raw_labels.items():
+            if isinstance(item, Mapping):
+                value = _format_label_value(item.get("value"))
+                chunk = _code(f"{name}={value}")
+                if assessment := _clean_text(item.get("assessment")):
+                    chunk += f" ({_code(assessment)})"
+                if reasoning := _clean_text(item.get("reasoning")):
+                    chunk += f": {_code(truncate(reasoning))}"
+                parts.append(chunk)
+            else:
+                parts.append(_code(f"{name}={_format_label_value(item)}"))
+    body = "; ".join(parts) if parts else _code(json.dumps(dict(ann), ensure_ascii=False))
+    if queue := _clean_text(ann.get("queue_name")) or _clean_text(ann.get("queue_id")):
+        return f"{_code(queue)}: {body}"
+    return body
+
+
+def _format_label_value(value: Any) -> str:
+    if isinstance(value, list):
+        return ", ".join(str(item) for item in value)
+    if isinstance(value, dict):
+        return json.dumps(value, ensure_ascii=False)
+    return "" if value is None else str(value)
 
 
 def _code(text: str) -> str:

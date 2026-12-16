@@ -15,17 +15,22 @@ import stat
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from typer.testing import CliRunner, Result
 
 from pup_finetune.cli import app
 from pup_finetune.cli import dataset as dataset_cli
+from pup_finetune.datadog.annotations import (
+    ANNOTATED_INTERACTIONS_BY_TRACE_PATH,
+    ANNOTATION_QUEUES_PATH,
+)
 from pup_finetune.datadog.pup import Pup
 from pup_finetune.datadog.spans import EXPORT_PATH
 from pup_finetune.display import display_path
 from tests.fakes.llmobs import FakeExportApi, fixture_pages, page, span_item
-from tests.fakes.pup import FakePup
+from tests.fakes.pup import FakePup, PupCall
 
 runner = CliRunner()
 
@@ -860,11 +865,14 @@ def test_the_default_from_frozen_then_given_as_7d_later_reads_the_same_window(
     assert "using its --ml-app\n" in rerun.stderr  # not --from: 7d is the frozen now-7d
 
 
-def test_the_first_pull_into_a_directory_needs_ml_app(api: FakeExportApi, tmp_path: Path) -> None:
+def test_the_first_pull_into_a_directory_needs_ml_app_or_annotation_queue(
+    api: FakeExportApi, tmp_path: Path
+) -> None:
     result = invoke("pull", "ds")
     assert result.exit_code == 2
     assert result.stderr.startswith(
-        "Error [usage]: dataset pull needs --ml-app (ds has no settings yet)\n"
+        "Error [usage]: dataset pull needs --ml-app or --annotation-queue "
+        "(ds has no settings yet)\n"
     )
     assert api.requests == []
     assert not (tmp_path / "ds").exists()
@@ -939,3 +947,295 @@ def test_a_pull_that_failed_part_way_resumes_toward_the_limits_it_was_given(
     assert limits["target_count"] == 200
     resumed = output_json(pull(target))  # what the failure's hint runs: no --target-count
     assert resumed["accepted"] == FIXTURE_ROWS
+
+
+# --- annotations ----------------------------------------------------------------------------
+
+QUEUE_ID = "11111111-1111-4111-8111-111111111111"
+OTHER_QUEUE_ID = "22222222-2222-4222-8222-222222222222"
+
+
+def _serve_with_annotations(
+    use_pup: UsePup,
+    pages: list[dict[str, Any]],
+    *,
+    by_trace: dict[str, list[dict[str, Any]]] | None = None,
+    queue_items: list[dict[str, Any]] | None = None,
+    queue_name: str = "Quality Queue",
+) -> FakeExportApi:
+    export = FakeExportApi(pages)
+    fake = export.install(FakePup())
+    export_handler = fake.handler("api", EXPORT_PATH)
+    assert export_handler is not None
+
+    def router(call: PupCall) -> Any:
+        parsed = urlsplit(call.args[1])
+        path, qs = parsed.path, parse_qs(parsed.query)
+        if path == EXPORT_PATH:
+            return export_handler(call)
+        if path == ANNOTATION_QUEUES_PATH:
+            return {
+                "data": [
+                    {
+                        "id": QUEUE_ID,
+                        "type": "queues",
+                        "attributes": {
+                            "name": queue_name,
+                            "annotation_schema": {
+                                "label_schemas": [{"id": "lbl-1", "name": "sentiment"}]
+                            },
+                        },
+                    }
+                ]
+                if QUEUE_ID in qs.get("queueIds", [])
+                else []
+            }
+        if path == ANNOTATED_INTERACTIONS_BY_TRACE_PATH:
+            items = [
+                item for tid in qs.get("contentIds", []) for item in (by_trace or {}).get(tid, [])
+            ]
+            return {
+                "data": {
+                    "id": "by-trace",
+                    "type": "annotated_interactions_by_trace",
+                    "attributes": {"total_count": len(items), "annotated_interactions": items},
+                }
+            }
+        if path == f"{ANNOTATION_QUEUES_PATH}/{QUEUE_ID}/annotated-interactions":
+            return {
+                "data": {
+                    "id": QUEUE_ID,
+                    "type": "annotated_interactions",
+                    "attributes": {"annotated_interactions": queue_items or []},
+                }
+            }
+        raise AssertionError(f"unexpected api path: {call.args[1]}")
+
+    fake.on("api", handler=router)
+    use_pup(fake.client())
+    return export
+
+
+def _ann_interaction(
+    trace_id: str,
+    value: str,
+    *,
+    kind: str = "trace",
+    queue_id: str | None = QUEUE_ID,
+) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "id": f"int-{trace_id}",
+        "type": kind,
+        "content_id": trace_id,
+        "annotations": [
+            {
+                "id": f"ann-{trace_id}",
+                "label_values": [
+                    {
+                        "label_schema_id": "lbl-1",
+                        "value": [value],
+                        "assessment": "pass",
+                        "reasoning": "Good response",
+                    }
+                ],
+            }
+        ],
+    }
+    if queue_id is not None:
+        item["queue_id"] = queue_id
+    return item
+
+
+def test_pull_include_annotations_freezes_and_surfaces_in_sample(
+    use_pup: UsePup, tmp_path: Path
+) -> None:
+    pages = [
+        page(
+            [
+                conversation("s1", "trace-1", "Hello?", "Hi there."),
+                conversation("s2", "trace-2", "Bye?", "See you."),
+            ]
+        )
+    ]
+    _serve_with_annotations(
+        use_pup, pages, by_trace={"trace-1": [_ann_interaction("trace-1", "Positive")]}
+    )
+    target = tmp_path / "ds"
+    result = pull(target, "--include-annotations")
+    assert result.exit_code == 0, result.stderr
+    data = output_json(result)
+    assert data["pull"]["annotated_rows"] == 1
+    assert data["pull"]["annotated_traces"] == 1
+    assert "annotation_queue" not in data["pull"]
+
+    # Frozen flagless rerun works without error.
+    rerun = invoke("pull", str(target))
+    assert rerun.exit_code == 0, rerun.stderr
+    assert "using its --ml-app, --include-annotations" in rerun.stderr
+
+    # Sample JSON and Markdown surface annotations.
+    review = tmp_path / "review.md"
+    sampled = output_json(invoke("sample", str(target), "--markdown", str(review)))
+    rows_by_id = {row["id"]: row for row in sampled["rows"]}
+    assert rows_by_id["trace-1:s1"]["annotations"][0]["queue"] == "Quality Queue"
+    assert "annotations" not in rows_by_id["trace-2:s2"]
+    assert "- Annotations: `Quality Queue`: `sentiment=Positive` (`pass`): `Good response`" in (
+        review.read_text()
+    )
+
+
+def test_pull_by_annotation_queue_works_without_ml_app_and_freezes_settings(
+    use_pup: UsePup, tmp_path: Path
+) -> None:
+    pages = [page([conversation("s1", "trace-1", "Question?", "Answer.")])]
+    queue_items = [
+        _ann_interaction("trace-1", "Positive", queue_id=None),
+        {"id": "int-unann", "type": "trace", "content_id": "trace-empty", "annotations": []},
+        _ann_interaction("sess-1", "Positive", kind="session", queue_id=None),
+    ]
+    export = _serve_with_annotations(use_pup, pages, queue_items=queue_items)
+    target = tmp_path / "ds"
+    first = invoke("pull", str(target), "--annotation-queue", QUEUE_ID)
+    assert first.exit_code == 0, first.stderr
+    data = output_json(first)
+    assert data["pull"]["annotated_rows"] == 1
+    assert data["pull"]["annotated_traces"] == 1
+    assert data["pull"]["annotation_queue"] == {
+        "id": QUEUE_ID,
+        "name": "Quality Queue",
+        "annotated_traces": 1,
+        "unannotated_traces": 1,
+        "non_trace_interactions": 1,
+    }
+    sent_query = export.requests[0]["data"]["attributes"]["filter"]["query"]
+    assert '@trace_id:("trace-1")' in sent_query
+
+    # Flagless rerun succeeds and uses cached batch.
+    rerun = invoke("pull", str(target))
+    assert rerun.exit_code == 0, rerun.stderr
+    assert output_json(rerun)["pull"]["pages_cached"] == 1
+
+    # Conflicting queue or adding --ml-app on rerun fails with settings_conflict.
+    conflict_queue = invoke("pull", str(target), "--annotation-queue", OTHER_QUEUE_ID)
+    assert conflict_queue.exit_code == 2
+    assert "Error [settings_conflict]:" in conflict_queue.stderr
+    conflict_app = invoke("pull", str(target), "--ml-app", "some-app")
+    assert conflict_app.exit_code == 2
+    assert "Error [settings_conflict]:" in conflict_app.stderr
+
+
+def test_pull_annotation_queue_warns_when_annotated_traces_outside_time_window(
+    use_pup: UsePup, tmp_path: Path
+) -> None:
+    _serve_with_annotations(
+        use_pup, [page([])], queue_items=[_ann_interaction("trace-old", "Positive", queue_id=None)]
+    )
+    data = output_json(invoke("pull", str(tmp_path / "ds"), "--annotation-queue", QUEUE_ID))
+    assert data["pull"]["matched_spans"] == 0
+    assert any("widen --from" in warning for warning in data["warnings"])
+
+
+def test_pull_annotation_queue_warns_on_partial_window_cutoff_and_empty_queue(
+    use_pup: UsePup, tmp_path: Path
+) -> None:
+    # 3 annotated traces in the queue, only 1 matches in the time window.
+    queue_items = [
+        _ann_interaction("trace-in", "Positive", queue_id=None),
+        _ann_interaction("trace-old-1", "Negative", queue_id=None),
+        _ann_interaction("trace-old-2", "Negative", queue_id=None),
+    ]
+    pages = [page([conversation("s1", "trace-in", "Inside window?", "Yes.")])]
+
+    _serve_with_annotations(use_pup, pages, queue_items=queue_items)
+    partial = output_json(
+        invoke("pull", str(tmp_path / "ds-partial"), "--annotation-queue", QUEUE_ID)
+    )
+    assert partial["pull"]["stopped"] == "exhausted"
+    assert any(
+        "2 of 3 annotated traces in annotation queue" in warning and "widen --from" in warning
+        for warning in partial["warnings"]
+    )
+
+    # Also fires when counted >= target_count (e.g. --sample random exhausts all batches).
+    _serve_with_annotations(use_pup, pages, queue_items=queue_items)
+    capped = output_json(
+        invoke(
+            "pull",
+            str(tmp_path / "ds-random"),
+            "--annotation-queue",
+            QUEUE_ID,
+            "--sample",
+            "random",
+            "--target-count",
+            "1",
+        )
+    )
+    assert capped["pull"]["stopped"] == "exhausted"
+    assert any(
+        "2 of 3 annotated traces in annotation queue" in warning for warning in capped["warnings"]
+    )
+
+    # Empty queue emits the empty-queue warning.
+    _serve_with_annotations(use_pup, [page([])], queue_items=[])
+    empty = output_json(invoke("pull", str(tmp_path / "ds-empty"), "--annotation-queue", QUEUE_ID))
+    assert empty["pull"]["matched_spans"] == 0
+    assert any("has no annotated traces" in warning for warning in empty["warnings"])
+
+
+def test_pull_annotation_queue_rerun_survives_upstream_queue_membership_changes(
+    use_pup: UsePup, tmp_path: Path
+) -> None:
+    pages = [
+        page(
+            [
+                conversation("s1", "trace-1", "First prompt?", "First answer."),
+                conversation("s2", "trace-2", "Second prompt?", "Second answer."),
+            ]
+        )
+    ]
+    queue_items = [
+        _ann_interaction("trace-1", "Positive", queue_id=None),
+        _ann_interaction("trace-2", "Positive", queue_id=None),
+    ]
+    _serve_with_annotations(use_pup, pages, queue_items=queue_items)
+    target = tmp_path / "ds"
+    first = invoke("pull", str(target), "--annotation-queue", QUEUE_ID, "--target-count", "1")
+    assert first.exit_code == 0, first.stderr
+    assert output_json(first)["accepted"] == 1
+
+    # Upstream queue gains trace-3 and drops trace-1 before a flagless rerun raises --target-count.
+    queue_items[:] = [
+        _ann_interaction("trace-2", "Positive", queue_id=None),
+        _ann_interaction("trace-3", "Negative", queue_id=None),
+    ]
+    rerun = invoke("pull", str(target), "--target-count", "10")
+    assert rerun.exit_code == 0, rerun.stderr
+    data = output_json(rerun)
+    assert data["accepted"] == 2
+    assert data["pull"]["pages_cached"] == 1
+    assert data["pull"]["pages_fetched"] == 0
+
+
+def test_pull_annotation_queue_rejects_invalid_uuid(api: FakeExportApi, tmp_path: Path) -> None:
+    result = invoke("pull", str(tmp_path / "ds"), "--annotation-queue", "not-a-uuid")
+    assert result.exit_code == 2
+    assert "Error [usage]: annotation queue id 'not-a-uuid' is not a valid UUID" in result.stderr
+    assert api.requests == []
+    assert not (tmp_path / "ds").exists()
+
+
+def test_pull_rejects_adding_annotation_flags_to_existing_non_annotated_dataset(
+    api: FakeExportApi, tmp_path: Path
+) -> None:
+    target = tmp_path / "ds"
+    assert pull(target).exit_code == 0
+    inc = pull(target, "--include-annotations")
+    assert inc.exit_code == 2
+    assert inc.stderr.startswith(
+        "Error [settings_conflict]: ds froze --include-annotations off on its first pull\n"
+    )
+    queued = pull(target, "--annotation-queue", QUEUE_ID)
+    assert queued.exit_code == 2
+    assert queued.stderr.startswith(
+        "Error [settings_conflict]: ds froze --annotation-queue (none) on its first pull\n"
+    )

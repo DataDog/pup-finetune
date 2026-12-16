@@ -58,7 +58,7 @@ import hashlib
 import heapq
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -68,7 +68,7 @@ from pup_finetune.data.checks import CheckOptions, check_span
 from pup_finetune.data.convert import ReasoningMode, check_reasoning
 from pup_finetune.data.dataset_dir import AddResult, DatasetDir, DatasetSettings, SourceKind
 from pup_finetune.data.exclusions import Exclusion, ExclusionCode
-from pup_finetune.data.schema import TrainingRow, row_content_hash, without_reasoning
+from pup_finetune.data.schema import SourceRef, TrainingRow, row_content_hash, without_reasoning
 from pup_finetune.data.split import DEFAULT_SEED, SplitParams
 from pup_finetune.data.trajectories import (
     ConversionStats,
@@ -76,21 +76,40 @@ from pup_finetune.data.trajectories import (
     comparable_tools,
     rows_from_spans,
 )
+from pup_finetune.datadog.annotations import (
+    TRACE_ID_BATCH_SIZE,
+    QueueAnnotations,
+    fetch_annotations_by_trace_ids,
+    fetch_queue_annotations,
+    validate_queue_id,
+)
 from pup_finetune.datadog.pup import Pup
 from pup_finetune.datadog.spans import (
     CACHED_PAGES_NOTE,
+    Account,
     Clock,
     ExportStats,
     LLMObsSpan,
     SpanQuery,
     TimeBound,
     UnreadableSpan,
+    check_cache_account,
+    current_account,
     epoch_ms,
     iter_span_pages,
 )
-from pup_finetune.errors import ExternalError, UsageError
+from pup_finetune.errors import ExternalError, SettingsConflict, StateError, UsageError
 from pup_finetune.next_steps import command
-from pup_finetune.storage import DirectoryLock, atomic_write_json, make_private_dir, read_json
+from pup_finetune.storage import (
+    DirectoryLock,
+    atomic_write_json,
+    canonical_json,
+    make_private_dir,
+    read_json,
+    settings_hash,
+)
+
+QUEUE_CACHE_FILE = "queue.json"
 
 DEFAULT_TARGET_COUNT = 200
 DEFAULT_MAX_CANDIDATES = 5000
@@ -124,6 +143,10 @@ class PullOptions:
     """Keep at most this many rows of any one trace; the rest are ``trace_row_cap``."""
     sample: SampleMode = "first"
     """``first`` stops at ``target_count``; ``random`` samples all candidates (:func:`_ordered`)."""
+    include_annotations: bool = False
+    """Fetch human annotations from Datadog for each pulled trace."""
+    annotation_queue: str | None = None
+    """Only traces annotated in this Datadog annotation queue (implies ``include_annotations``)."""
     window: tuple[TimeBound, TimeBound] | None = None
     """The ``from`` and ``to`` the export sends, a relative time resolved to epoch ms;
     ``None`` until :meth:`resolved` or :meth:`with_window` sets it."""
@@ -142,6 +165,9 @@ class PullOptions:
             raise UsageError(
                 f"--sample must be one of {', '.join(SAMPLE_MODES)}, not {self.sample!r}"
             )
+        if self.annotation_queue is not None:
+            object.__setattr__(self, "annotation_queue", validate_queue_id(self.annotation_queue))
+            object.__setattr__(self, "include_annotations", True)
 
     def resolved(self, now_ms: int) -> PullOptions:
         """These options with the time range of ``query`` resolved at ``now_ms``."""
@@ -181,6 +207,8 @@ class PullOptions:
             # Only when set, so the settings of a dataset pulled before these options still match.
             **({"max_rows_per_trace": self.max_rows_per_trace} if self.max_rows_per_trace else {}),
             **({"sample": self.sample} if self.sample != "first" else {}),
+            **({"include_annotations": True} if self.include_annotations else {}),
+            **({"annotation_queue": self.annotation_queue} if self.annotation_queue else {}),
         }
 
     def dataset_settings(self, split: SplitParams) -> DatasetSettings:
@@ -220,6 +248,12 @@ class Collection:
     duplicates: list[tuple[TrainingRow, str]] = field(default_factory=list)
     """Each row excluded as ``duplicate_conversation``, with the id of the row it repeats
     (which may be over the target)."""
+    annotated_rows: int = 0
+    """Accepted rows carrying at least one human annotation."""
+    annotated_traces: int = 0
+    """Distinct traces among the accepted rows that carry at least one human annotation."""
+    queue_annotations: QueueAnnotations | None = None
+    """Queue metadata and annotations when pulled from ``--annotation-queue``."""
 
     def stats(self) -> dict[str, Any]:
         """The export, check and conversion counts, as JSON."""
@@ -257,42 +291,89 @@ def collect(
     """
     if options.window is None:
         options = options.resolved(epoch_ms(clock))
-    query = replace(options.export_query, max_spans=options.max_candidates)
-    pages = iter_span_pages(pup, query, cache_dir=cache_dir, sleep=sleep)
+    queue_annotations: QueueAnnotations | None = None
+    if options.annotation_queue is not None:
+        queue_annotations = _load_or_fetch_queue(pup, options.annotation_queue, cache_dir)
+        if not queue_annotations.trace_ids:
+            return Collection(stopped="exhausted", queue_annotations=queue_annotations)
+        if progress is not None:
+            progress(
+                f"queue {queue_annotations.queue_id}: "
+                f"{len(queue_annotations.trace_ids)} annotated traces"
+            )
+        batches: list[tuple[SpanQuery, Path | None]] = []
+        for chunk in _trace_batches(queue_annotations.trace_ids):
+            batch_query = replace(options.export_query, trace_ids=chunk)
+            batch_cache = (
+                cache_dir / f"queue-batch-{settings_hash(batch_query.settings())[:16]}"
+                if cache_dir is not None
+                else None
+            )
+            batches.append((batch_query, batch_cache))
+    else:
+        batches = [(options.export_query, cache_dir)]
+
+    export_stats = ExportStats()
     check_options = CheckOptions(include_errors=options.include_errors)
-    result = Collection(export=pages.stats)
+    result = Collection(export=export_stats, queue_annotations=queue_annotations)
     passing: list[LLMObsSpan] = []
     seen: set[str] = set()
     traces: set[str] = set()
     converted = _Converted()
     stopped: StopReason | None = None
-    for number, page in enumerate(pages, start=1):
-        added = False
-        for span in page:
-            if span.span_id in seen:
-                result.duplicate_spans += 1
-                continue
-            seen.add(span.span_id)
-            traces.add(span.trace_id)
-            result.read_ids.add(f"{span.trace_id}:{span.span_id}")
-            exclusion = check_span(span, check_options)
-            if exclusion is None:
-                passing.append(span)
-                added = True
-            else:
-                result.exclusions.append(exclusion)
-        if options.sample == "random":
-            if progress is not None:
-                progress(f"page {number}: {len(seen)} spans read")
-            continue
-        if added:
-            converted = _convert(passing, options)
-        accepted = sum(1 for row in converted.rows if row.id not in dropped)
-        if progress is not None:
-            progress(f"page {number}: {len(seen)} spans read, {accepted} rows accepted")
-        if accepted >= options.target_count:
-            stopped = "target_count"
+    page_number = 0
+    items_read = 0
+    all_exhausted = True
+
+    for batch_query, batch_cache in batches:
+        remaining = options.max_candidates - items_read
+        if remaining <= 0:
+            all_exhausted = False
             break
+        pages = iter_span_pages(
+            pup,
+            replace(batch_query, max_spans=remaining),
+            cache_dir=batch_cache,
+            sleep=sleep,
+        )
+        page_offset = page_number
+        hit_target = False
+        for page in pages:
+            page_number += 1
+            added = False
+            for span in page:
+                if span.span_id in seen:
+                    result.duplicate_spans += 1
+                    continue
+                seen.add(span.span_id)
+                traces.add(span.trace_id)
+                result.read_ids.add(f"{span.trace_id}:{span.span_id}")
+                exclusion = check_span(span, check_options)
+                if exclusion is None:
+                    passing.append(span)
+                    added = True
+                else:
+                    result.exclusions.append(exclusion)
+            if options.sample == "random":
+                if progress is not None:
+                    progress(f"page {page_number}: {len(seen)} spans read")
+                continue
+            if added:
+                converted = _convert(passing, options)
+            accepted = sum(1 for row in converted.rows if row.id not in dropped)
+            if progress is not None:
+                progress(f"page {page_number}: {len(seen)} spans read, {accepted} rows accepted")
+            if accepted >= options.target_count:
+                stopped = "target_count"
+                hit_target = True
+                break
+        _merge_export_stats(export_stats, pages.stats, page_offset=page_offset)
+        items_read += pages.stats.spans + pages.stats.invalid_spans
+        if hit_target or not pages.stats.exhausted:
+            all_exhausted = False
+            break
+
+    export_stats.exhausted = all_exhausted
     if options.sample == "random":
         converted = _convert(passing, options, seed, held)
     rows = converted.rows
@@ -305,7 +386,7 @@ def collect(
     result.produced_ids = {row.id for row in rows} | {
         e.row_id for e in result.exclusions if e.row_id is not None
     }
-    result.exclusions.extend(_unreadable(span) for span in pages.stats.unreadable)
+    result.exclusions.extend(_unreadable(span) for span in export_stats.unreadable)
     target = options.target_count
     if options.sample == "random":
         # Stored rows this read stops short of keep their places in the sample.
@@ -313,10 +394,164 @@ def collect(
     result.rows = _up_to_target(rows, max(0, target), dropped)
     result.over_target = len(rows) - len(result.rows)
     result.counted = sum(1 for row in result.rows if row.id not in dropped)
+    if queue_annotations is not None:
+        result.rows = _attach_annotations(result.rows, queue_annotations.annotations_by_trace)
+    elif options.include_annotations:
+        trace_ids = list(
+            dict.fromkeys(row.source.trace_id for row in result.rows if row.source.trace_id)
+        )
+        if trace_ids:
+            if progress is not None:
+                progress(f"fetching annotations for {len(trace_ids)} traces")
+            result.rows = _attach_annotations(
+                result.rows, fetch_annotations_by_trace_ids(pup, trace_ids)
+            )
+    result.annotated_rows = sum(1 for row in result.rows if row.source.annotations)
+    result.annotated_traces = len(
+        {
+            row.source.trace_id
+            for row in result.rows
+            if row.source.annotations and row.source.trace_id
+        }
+    )
     if stopped is None:
-        stopped = "exhausted" if pages.stats.exhausted else "max_candidates"
+        stopped = "exhausted" if export_stats.exhausted else "max_candidates"
     result.stopped = stopped
     return result
+
+
+def _load_or_fetch_queue(pup: Pup, queue_id: str, cache_dir: Path | None) -> QueueAnnotations:
+    if cache_dir is None:
+        return fetch_queue_annotations(pup, queue_id)
+    account = current_account(pup)
+    make_private_dir(cache_dir)
+    cached = _read_queue_cache(cache_dir, queue_id, account)
+    if cached is not None:
+        return cached
+    qa = fetch_queue_annotations(pup, queue_id)
+    _write_queue_cache(cache_dir, qa, account)
+    return qa
+
+
+def _read_queue_cache(cache_dir: Path, queue_id: str, account: Account) -> QueueAnnotations | None:
+    path = cache_dir / QUEUE_CACHE_FILE
+    try:
+        data = read_json(path)
+    except FileNotFoundError:
+        return None
+    if not isinstance(data, dict):
+        raise StateError(f"{path}: expected a JSON object")
+    cached_queue_id = data.get("queue_id")
+    queue_name = data.get("queue_name")
+    trace_ids = data.get("trace_ids")
+    by_trace = data.get("annotations_by_trace")
+    total = data.get("total_interactions")
+    unannotated = data.get("unannotated_traces")
+    non_trace = data.get("non_trace_interactions")
+    if (
+        not isinstance(cached_queue_id, str)
+        or not (queue_name is None or isinstance(queue_name, str))
+        or not isinstance(trace_ids, list)
+        or not all(isinstance(tid, str) and tid for tid in trace_ids)
+        or not isinstance(by_trace, dict)
+        or not all(
+            isinstance(tid, str)
+            and isinstance(anns, list)
+            and all(isinstance(ann, dict) for ann in anns)
+            for tid, anns in by_trace.items()
+        )
+        or type(total) is not int
+        or total < 0
+        or type(unannotated) is not int
+        or unannotated < 0
+        or type(non_trace) is not int
+        or non_trace < 0
+    ):
+        raise StateError(
+            f"{path}: invalid annotation queue cache",
+            hint=f"delete {cache_dir} to export from the start",
+        )
+    try:
+        canonical_json(data).encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise StateError(
+            f"{path}: invalid annotation queue cache",
+            hint=f"delete {cache_dir} to export from the start",
+        ) from exc
+    if cached_queue_id != queue_id:
+        raise SettingsConflict(
+            f"{cache_dir} holds annotations exported for a different queue",
+            hint="use a new directory, or delete this one to export from the start",
+        )
+    check_cache_account(cache_dir, data.get("account"), account, what="annotations")
+    return QueueAnnotations(
+        queue_id=cached_queue_id,
+        queue_name=queue_name,
+        trace_ids=tuple(trace_ids),
+        annotations_by_trace=by_trace,
+        total_interactions=total,
+        unannotated_traces=unannotated,
+        non_trace_interactions=non_trace,
+    )
+
+
+def _write_queue_cache(cache_dir: Path, qa: QueueAnnotations, account: Account) -> None:
+    data: dict[str, Any] = {
+        "queue_id": qa.queue_id,
+        "queue_name": qa.queue_name,
+        "trace_ids": list(qa.trace_ids),
+        "annotations_by_trace": qa.annotations_by_trace,
+        "total_interactions": qa.total_interactions,
+        "unannotated_traces": qa.unannotated_traces,
+        "non_trace_interactions": qa.non_trace_interactions,
+        "account": account,
+    }
+    atomic_write_json(cache_dir / QUEUE_CACHE_FILE, data, ensure_ascii=True)
+
+
+def _trace_batches(trace_ids: tuple[str, ...]) -> list[tuple[str, ...]]:
+    return [
+        trace_ids[i : i + TRACE_ID_BATCH_SIZE]
+        for i in range(0, len(trace_ids), TRACE_ID_BATCH_SIZE)
+    ]
+
+
+def _merge_export_stats(target: ExportStats, batch: ExportStats, *, page_offset: int) -> None:
+    target.pages_fetched += batch.pages_fetched
+    target.pages_cached += batch.pages_cached
+    target.spans += batch.spans
+    target.invalid_spans += batch.invalid_spans
+    target.timeout_retries += batch.timeout_retries
+    target.unreadable.extend(
+        UnreadableSpan(page_offset + span.page, span.index, span.span_id, span.trace_id)
+        for span in batch.unreadable
+    )
+
+
+def _attach_annotations(
+    rows: Sequence[TrainingRow], annotations_by_trace: Mapping[str, list[dict[str, Any]]]
+) -> list[TrainingRow]:
+    attached: list[TrainingRow] = []
+    for row in rows:
+        trace_id = row.source.trace_id
+        annotations = annotations_by_trace.get(trace_id) if trace_id else None
+        if annotations:
+            source = SourceRef(
+                **row.source.model_dump(exclude={"annotations"}),
+                annotations=list(annotations),
+            )
+            attached.append(
+                TrainingRow(
+                    id=row.id,
+                    messages=row.messages,
+                    tools=row.tools,
+                    source=source,
+                    schema_version=row.schema_version,
+                )
+            )
+        else:
+            attached.append(row)
+    return attached
 
 
 @dataclass

@@ -175,6 +175,35 @@ def test_row_to_dict_keeps_our_metadata(fixture_rows: list[TrainingRow]) -> None
     data = row_to_dict(by_id(fixture_rows, "row-weather-001"))
     assert set(data) == {"id", "messages", "tools", "source", "schema_version"}
     assert data["source"]["trace_id"] == "synthetic-trace-0001"
+    assert "annotations" not in data["source"]
+
+
+def test_row_to_dict_round_trips_annotations_and_provider_dict_omits_them(tmp_path: Path) -> None:
+    annotations = [
+        {
+            "id": "ann-1",
+            "interaction_id": "int-1",
+            "queue_name": "Review",
+            "labels": {"quality": {"value": ["Pass"], "assessment": "pass"}},
+        }
+    ]
+    row = validate_row(
+        {
+            "id": "row-ann",
+            "messages": [
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "content": "Hi"},
+            ],
+            "source": {"trace_id": "t-1", "annotations": annotations},
+        }
+    )
+    dumped = row_to_dict(row)
+    assert dumped["source"]["annotations"] == annotations
+    assert validate_row(dumped) == row
+    assert "source" not in to_provider_dict(row)
+    path = tmp_path / "rows.jsonl"
+    write_rows(path, [row])
+    assert list(read_rows(path)) == [row]
 
 
 # --- to_provider_dict -------------------------------------------------------------------
