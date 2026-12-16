@@ -278,9 +278,9 @@ Safety: Free · reads nothing · PUP_READ_ONLY: allowed.
 
 ## `pup finetune dataset pull`
 
-Pull --ml-app's LLM spans from Datadog into DIR as training rows, with splits. The filter, the time range, the Rows options and the splits are frozen on the first pull, so a rerun needs no flag: `dataset pull DIR` resumes, and a higher --target-count reads further.
+Pull LLM spans from Datadog into DIR as training rows, with splits, by --ml-app or --annotation-queue. The filter, the time range, the Rows options and the splits are frozen on the first pull, so a rerun needs no flag: `dataset pull DIR` resumes, and a higher --target-count reads further.
 
-Excluded rows are recorded in excluded.jsonl with their reason. On a rerun, a flag left out takes the frozen value and a flag with another value fails, so use a new directory for other settings. Raw pages are cached in DIR/raw/, so a rerun resumes without fetching them again, and a higher --target-count or --max-candidates (which are not frozen) reads further (a stored row that turns out to be a prefix of a longer conversation of its trace is then excluded as contained_conversation). A relative --from or --to, such as the default 7d, is resolved when the first pull starts and that window is frozen with the expressions: a rerun reads the same window, however much later it runs, and its result's window says so. Spans are LLM spans of --ml-app in the time range, narrowed by --span-name, --query and --tag. Each span becomes a conversation (input then output messages; a plain input or output value is the user or assistant message); per trace, a conversation another one contains is dropped, so sub-agents stay their own rows. Errored LLM calls are excluded as span_error unless --include-errors is passed. Reading stops once --target-count rows are accepted or --max-candidates spans are read, unreadable ones included. --max-rows-per-trace N keeps a trace's first N rows and excludes the rest as trace_row_cap. --sample random instead reads every span up to --max-candidates, then deals rows round-robin over the traces in an order --seed fixes (one row of every trace, then a second one, and so on, the rows a pull already stored first; with --max-rows-per-trace, N rounds) and keeps the first --target-count, so one long trace cannot fill the dataset. A relative time is a number and a unit (s, m, h, d or w, or spelled out, such as 5min or 2hours), with or without now- in front (7d is now-7d), or now; it is resolved once, when the command starts. A bare number is epoch milliseconds, not seconds: one below 10^11 (before March 1973) is refused.
+Excluded rows are recorded in excluded.jsonl with their reason. On a rerun, a flag left out takes the frozen value and a flag with another value fails, so use a new directory for other settings. Raw pages are cached in DIR/raw/, so a rerun resumes without fetching them again, and a higher --target-count or --max-candidates (which are not frozen) reads further (a stored row that turns out to be a prefix of a longer conversation of its trace is then excluded as contained_conversation). A relative --from or --to, such as the default 7d, is resolved when the first pull starts and that window is frozen with the expressions: a rerun reads the same window, however much later it runs, and its result's window says so. Spans are LLM spans in the time range, selected by --ml-app and/or --annotation-queue and narrowed by --span-name, --query and --tag. With --include-annotations, human annotations from Datadog are fetched per pulled trace and stored in source.annotations (--annotation-queue implies --include-annotations and restricts the pull to traces annotated in that queue). Each span becomes a conversation (input then output messages; a plain input or output value is the user or assistant message); per trace, a conversation another one contains is dropped, so sub-agents stay their own rows. Errored LLM calls are excluded as span_error unless --include-errors is passed. Reading stops once --target-count rows are accepted or --max-candidates spans are read, unreadable ones included. --max-rows-per-trace N keeps a trace's first N rows and excludes the rest as trace_row_cap. --sample random instead reads every span up to --max-candidates, then deals rows round-robin over the traces in an order --seed fixes (one row of every trace, then a second one, and so on, the rows a pull already stored first; with --max-rows-per-trace, N rounds) and keeps the first --target-count, so one long trace cannot fill the dataset. A relative time is a number and a unit (s, m, h, d or w, or spelled out, such as 5min or 2hours), with or without now- in front (7d is now-7d), or now; it is resolved once, when the command starts. A bare number is epoch milliseconds, not seconds: one below 10^11 (before March 1973) is refused.
 
 ```
 pup finetune dataset pull [OPTIONS] DIR
@@ -297,6 +297,7 @@ pup finetune dataset pull [OPTIONS] DIR
 | `--span-name` | `NAME` |  | Only spans with this name. |
 | `--query` | `TEXT` |  | Only spans that match this search query. |
 | `--tag` | `KEY:VALUE, repeatable` |  | Only spans with this tag; repeatable. |
+| `--annotation-queue` | `QUEUE_ID` |  | Only traces annotated in this Datadog annotation queue (implies --include-annotations). |
 | `--from` | `TIME` | `7d` | Start: ISO 8601, epoch ms, or relative: 7d, 24h, now-7d, now. |
 | `--to` | `TIME` | `now` | End, in the same forms as --from. |
 | **Limits** | | | |
@@ -305,6 +306,7 @@ pup finetune dataset pull [OPTIONS] DIR
 | **Rows** | | | |
 | `--reasoning` | `omit\|preserve` | `omit` | omit or preserve reasoning messages. |
 | `--include-errors` |  |  | Keep errored LLM calls. |
+| `--include-annotations` |  |  | Fetch human annotations from Datadog for each pulled trace. |
 | `--sample` | `first\|random` | `first` | first rows read, or random: spread over traces (by --seed). |
 | `--max-rows-per-trace` | `N (x>=1)` |  | At most this many rows from any one trace. |
 | **Splits** | | | |
@@ -316,6 +318,7 @@ Examples:
 
 ```sh
 pup finetune dataset pull datasets/my-agent --ml-app my-agent --from 7d --span-name chat
+pup finetune dataset pull datasets/my-agent --annotation-queue 00000000-0000-4000-8000-000000000001
 pup finetune dataset pull datasets/my-agent --target-count 500
 ```
 

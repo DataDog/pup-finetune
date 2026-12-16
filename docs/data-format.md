@@ -31,9 +31,14 @@ The messages follow these rules:
   repaired: a row that breaks a rule is excluded with a code.
 
 `source` holds `trace_id`, `span_id`, `ml_app`, `model_name`, `start_ns` (the span's start in
-nanoseconds), `evaluations` (the span's evaluations by name) and `tags`. A later pull that
-reads a stored row's span again keeps the stored `source`: the row id fixes the trace and span,
-and the rest (such as evaluations or tags added since) is not updated.
+nanoseconds), `evaluations` (the span's evaluations by name), `tags`, and optionally
+`annotations` (omitted when empty). When pulled with `--include-annotations` or
+`--annotation-queue`, `annotations` holds one normalized record per non-empty human trace
+annotation (`id`, `interaction_id`, optional `queue_id`, `queue_name`, `created_by`,
+`created_at`, `modified_at`, and `labels` keyed by label name with `value` plus optional
+`type`, `assessment` and `reasoning`). A later pull that reads a stored row's span again keeps
+the stored `source`: the row id fixes the trace and span, and the rest (such as evaluations,
+tags or annotations added since) is not updated.
 
 A synthetic example, formatted over several lines here (a file holds one row per line):
 
@@ -97,7 +102,7 @@ API. Each span becomes one conversation: its input messages followed by its outp
 | `tool_calls[{name, arguments, tool_id}]` | `tool_calls[{id: tool_id, type: "function", function: {name, arguments}}]`, with `arguments` as a compact JSON object string. |
 | `tool_results[{result, tool_id}]` | One `{role: "tool", tool_call_id: tool_id, content: result}` per result, before the message's own content. |
 | `tool_definitions[{name, description, schema}]` | `tools[{type: "function", function: {name, description, parameters: schema}}]`. |
-| trace id, span id, `ml_app`, model, start, evaluations, tags | `source`. |
+| trace id, span id, `ml_app`, model, start, evaluations, tags, annotations | `source`. |
 
 A content list is joined when every part is text. An assistant message with neither content
 nor tool calls is dropped. Within a trace, a conversation that is a prefix or a duplicate of
@@ -224,6 +229,9 @@ the final assistant turn answers:
   "tags": ["split:train", "source:pup-finetune"]
 }
 ```
+
+When a row carries `source.annotations`, `metadata.annotations` preserves it on push and
+`dataset fetch` restores it to `source.annotations`.
 
 The receipt, `push.json`, records the project (`project`, `project_id`), the dataset
 (`dataset_name`, `dataset_id`, `dataset_version`), the record id of every row pushed

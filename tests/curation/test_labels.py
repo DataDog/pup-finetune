@@ -18,7 +18,14 @@ import pytest
 from pydantic import ValidationError
 
 from pup_finetune.curation.labels import Label, apply_labels, parse_labels, read_labels
-from pup_finetune.curation.samples import describe_row, render_assistant, sample_rows, truncate
+from pup_finetune.curation.samples import (
+    Sample,
+    describe_row,
+    render_assistant,
+    review_markdown,
+    sample_rows,
+    truncate,
+)
 from pup_finetune.data.dataset_dir import DatasetDir, DatasetSettings
 from pup_finetune.data.schema import Message, TrainingRow, validate_row
 from pup_finetune.data.split import SplitAssignments, SplitParams
@@ -472,3 +479,83 @@ def test_long_assistant_text_is_truncated() -> None:
     rendered = render_assistant(message)
     assert len(rendered) == 300
     assert rendered == "w" * 299 + "…"
+
+
+def test_describe_row_and_review_markdown_surface_annotations() -> None:
+    annotations = [
+        {
+            "id": "ann-1",
+            "interaction_id": "int-1",
+            "queue_id": "11111111-1111-4111-8111-111111111111",
+            "queue_name": "Quality Queue",
+            "labels": {
+                "sentiment": {
+                    "value": ["Positive"],
+                    "type": "categorical",
+                    "assessment": "pass",
+                    "reasoning": "Clear and accurate answer.",
+                }
+            },
+        }
+    ]
+    row = validate_row(
+        {
+            "id": "row-ann",
+            "messages": [
+                {"role": "user", "content": "Weather?"},
+                {"role": "assistant", "content": "Sunny."},
+            ],
+            "source": {"trace_id": "trace-1", "annotations": annotations},
+        }
+    )
+    described = describe_row(row, "train", {})
+    assert described["annotations"] == [
+        {
+            "queue": "Quality Queue",
+            "labels": {
+                "sentiment": {
+                    "value": ["Positive"],
+                    "assessment": "pass",
+                    "reasoning": "Clear and accurate answer.",
+                }
+            },
+        }
+    ]
+    md = review_markdown(
+        Sample([(row, "train")], {}, eligible=1),
+        dataset_dir="ds",
+        split="all",
+        seed=0,
+        label_command="pup finetune dataset label ds --file <LABELS_FILE>",
+    )
+    assert (
+        "- Annotations: `Quality Queue`: `sentiment=Positive` (`pass`): "
+        "`Clear and accurate answer.`"
+    ) in md
+
+    # Multiple annotations render as indented bullets.
+    multi = row.model_copy(
+        update={
+            "source": row.source.model_copy(
+                update={
+                    "annotations": [
+                        *annotations,
+                        {
+                            "id": "ann-2",
+                            "queue_name": "Safety",
+                            "labels": {"safe": {"value": True}},
+                        },
+                    ]
+                }
+            )
+        }
+    )
+    md_multi = review_markdown(
+        Sample([(multi, "train")], {}, eligible=1),
+        dataset_dir="ds",
+        split="all",
+        seed=0,
+        label_command="pup finetune dataset label ds --file <LABELS_FILE>",
+    )
+    assert "- Annotations:\n  - `Quality Queue`:" in md_multi
+    assert "\n  - `Safety`: `safe=True`" in md_multi

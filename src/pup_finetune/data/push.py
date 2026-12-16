@@ -122,18 +122,21 @@ def dataset_record(row: TrainingRow, split: SplitName) -> dict[str, Any]:
     provider = to_provider_dict(row)
     messages: list[dict[str, Any]] = provider["messages"]
     source = row.source
+    metadata: dict[str, Any] = {
+        "row_id": row.id,
+        "split": split,
+        "trace_id": source.trace_id,
+        "span_id": source.span_id,
+        "ml_app": source.ml_app,
+        "source_model": source.model_name,
+        "schema_version": row.schema_version,
+    }
+    if source.annotations:
+        metadata["annotations"] = source.annotations
     return {
         "input": {"messages": messages[:-1], "tools": provider.get("tools", [])},
         "expected_output": messages[-1],
-        "metadata": {
-            "row_id": row.id,
-            "split": split,
-            "trace_id": source.trace_id,
-            "span_id": source.span_id,
-            "ml_app": source.ml_app,
-            "source_model": source.model_name,
-            "schema_version": row.schema_version,
-        },
+        "metadata": metadata,
         "tags": [f"split:{split}", SOURCE_TAG],
     }
 

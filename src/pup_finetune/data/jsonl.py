@@ -70,7 +70,10 @@ def scan_rows(
 
 def row_to_dict(row: TrainingRow) -> dict[str, Any]:
     """The row as stored on disk: every field except unset (``None``) ones."""
-    return row.model_dump(mode="json", exclude_none=True)
+    data = row.model_dump(mode="json", exclude_none=True)
+    if not row.source.annotations:
+        data.get("source", {}).pop("annotations", None)
+    return data
 
 
 def write_rows(path: Path, rows: Iterable[TrainingRow]) -> int:

@@ -240,7 +240,24 @@ def test_a_record_of_a_row_without_tools_or_source() -> None:
     record = dataset_record(row, "train")
     assert record["input"] == {"messages": [{"role": "user", "content": "hi"}], "tools": []}
     assert record["metadata"]["trace_id"] is None
+    assert "annotations" not in record["metadata"]
     assert record["tags"] == ["split:train", SOURCE_TAG]
+
+
+def test_a_record_preserves_non_empty_annotations_in_metadata() -> None:
+    annotations = [{"id": "ann-1", "labels": {"quality": {"value": ["Good"]}}}]
+    row = validate_row(
+        {
+            "id": "row-ann",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+            ],
+            "source": {"trace_id": "t-1", "annotations": annotations},
+        }
+    )
+    record = dataset_record(row, "train")
+    assert record["metadata"]["annotations"] == annotations
 
 
 # --- pushing --------------------------------------------------------------------------------

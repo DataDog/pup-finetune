@@ -78,6 +78,7 @@ from pup_finetune.data.split import (
     SPLITS,
     SplitParams,
 )
+from pup_finetune.datadog.annotations import validate_queue_id
 from pup_finetune.datadog.datasets import DEFAULT_PROJECT, RECORDS_BATCH_SIZE
 from pup_finetune.datadog.pup import Pup
 from pup_finetune.datadog.spans import (
@@ -189,6 +190,16 @@ TagOption = Annotated[
         rich_help_panel=FILTER_PANEL,
     ),
 ]
+AnnotationQueueOption = Annotated[
+    str | None,
+    typer.Option(
+        "--annotation-queue",
+        metavar="QUEUE_ID",
+        help="Only traces annotated in this Datadog annotation queue (implies --include-annotations).",
+        show_default=False,
+        rich_help_panel=FILTER_PANEL,
+    ),
+]
 FromOption = Annotated[
     str,
     typer.Option(
@@ -241,6 +252,14 @@ IncludeErrorsOption = Annotated[
         rich_help_panel=ROWS_PANEL,
     ),
 ]
+IncludeAnnotationsOption = Annotated[
+    bool,
+    typer.Option(
+        "--include-annotations",
+        help="Fetch human annotations from Datadog for each pulled trace.",
+        rich_help_panel=ROWS_PANEL,
+    ),
+]
 SampleOption = Annotated[
     SampleMode,
     typer.Option(
@@ -261,10 +280,13 @@ MaxRowsPerTraceOption = Annotated[
 ]
 
 _PULL_FLAGS = (
-    "Spans are LLM spans of --ml-app in the time range, narrowed by --span-name, --query and "
-    "--tag. Each span becomes a conversation (input then output messages; a plain input or "
-    "output value is the user or assistant message); per trace, a conversation another one "
-    "contains is dropped, so sub-agents stay their own rows. "
+    "Spans are LLM spans in the time range, selected by --ml-app and/or --annotation-queue and "
+    "narrowed by --span-name, --query and --tag. With --include-annotations, human annotations "
+    "from Datadog are fetched per pulled trace and stored in source.annotations "
+    "(--annotation-queue implies --include-annotations and restricts the pull to traces "
+    "annotated in that queue). Each span becomes a conversation (input then output messages; "
+    "a plain input or output value is the user or assistant message); per trace, a conversation "
+    "another one contains is dropped, so sub-agents stay their own rows. "
     "Errored LLM calls are excluded as span_error unless --include-errors is passed. Reading "
     "stops once --target-count rows are accepted or --max-candidates spans are read, "
     "unreadable ones included. --max-rows-per-trace N keeps a trace's first N rows and excludes "
@@ -376,10 +398,10 @@ PULL_DOC = CommandDoc(
     path="dataset pull",
     short="Pull training rows from Datadog into a dataset directory.",
     description=describe(
-        "Pull --ml-app's LLM spans from Datadog into DIR as training rows, with splits. "
-        "The filter, the time range, the Rows options and the splits are frozen on the first "
-        "pull, so a rerun needs no flag: `dataset pull DIR` resumes, and a higher "
-        "--target-count reads further.",
+        "Pull LLM spans from Datadog into DIR as training rows, with splits, by --ml-app or "
+        "--annotation-queue. The filter, the time range, the Rows options and the splits are "
+        "frozen on the first pull, so a rerun needs no flag: `dataset pull DIR` resumes, and "
+        "a higher --target-count reads further.",
         "Excluded rows are recorded in excluded.jsonl with their reason. On a rerun, a flag "
         "left out takes the frozen value and a flag with another value fails, so use a new "
         "directory for other settings. Raw pages are cached in DIR/raw/, so a rerun resumes "
@@ -392,6 +414,8 @@ PULL_DOC = CommandDoc(
     ),
     examples=(
         "pup finetune dataset pull datasets/my-agent --ml-app my-agent --from 7d --span-name chat",
+        "pup finetune dataset pull datasets/my-agent --annotation-queue "
+        "00000000-0000-4000-8000-000000000001",
         "pup finetune dataset pull datasets/my-agent --target-count 500",
     ),
     safety=Safety(
@@ -938,12 +962,14 @@ def pull_rows(
     span_name: SpanNameOption = None,
     query: QueryOption = None,
     tag: TagOption = None,
+    annotation_queue: AnnotationQueueOption = None,
     from_: FromOption = DEFAULT_FROM,
     to: ToOption = DEFAULT_TO,
     target_count: TargetCountOption = DEFAULT_TARGET_COUNT,
     max_candidates: MaxCandidatesOption = DEFAULT_MAX_CANDIDATES,
     reasoning: ReasoningOption = "omit",
     include_errors: IncludeErrorsOption = False,
+    include_annotations: IncludeAnnotationsOption = False,
     sample: SampleOption = "first",
     max_rows_per_trace: MaxRowsPerTraceOption = None,
     seed: PullSeedOption = DEFAULT_SEED,
@@ -960,10 +986,12 @@ def pull_rows(
             "span_name": span_name,
             "query": query,
             "tag": tag,
+            "annotation_queue": annotation_queue,
             "from_": from_,
             "to": to,
             "reasoning": reasoning,
             "include_errors": include_errors,
+            "include_annotations": include_annotations,
             "sample": sample,
             "max_rows_per_trace": max_rows_per_trace,
             "seed": seed,
@@ -984,12 +1012,14 @@ def pull_rows(
         span_name=values["span_name"],
         query=values["query"],
         tags=values["tag"],
+        annotation_queue=values["annotation_queue"],
         from_=values["from_"],
         to=values["to"],
         target_count=target_count,
         max_candidates=max_candidates,
         reasoning=values["reasoning"],
         include_errors=values["include_errors"],
+        include_annotations=values["include_annotations"],
         sample=values["sample"],
         max_rows_per_trace=values["max_rows_per_trace"],
     )
@@ -1040,6 +1070,7 @@ def pull_rows(
             "traces": collection.traces,
             "accepted": len(collection.rows),
             **_spread(collection.rows),
+            **_annotation_pull_fields(collection, options),
             "added": added.added,
             "unchanged": added.unchanged,
             "excluded": added.excluded,
@@ -1128,12 +1159,13 @@ def _with_frozen(dataset: DatasetDir, directory: Path, values: Mapping[str, Any]
     """
     frozen = _frozen_pull_values(dataset)
     if frozen is None:
-        if values["ml_app"] is None:
+        if values["ml_app"] is None and values["annotation_queue"] is None:
             if dataset.is_dataset():
                 dataset.check_source("datadog")  # a dataset built by `dataset import`
             raise UsageError(
-                f"dataset pull needs --ml-app ({display_path(directory)} has no settings yet)",
-                hint="the first pull into a directory names the ml_app whose spans to read, "
+                f"dataset pull needs --ml-app or --annotation-queue "
+                f"({display_path(directory)} has no settings yet)",
+                hint="the first pull into a directory names --ml-app or --annotation-queue, "
                 "and freezes it with the filter; a rerun takes them from the directory",
             )
         return dict(values)
@@ -1176,6 +1208,8 @@ def _comparable(name: str, value: Any) -> Any:
         return parse_time_bound(str(value), "--from" if name == "from_" else "--to")
     if name == "tag":
         return _parse_tags(value or ())
+    if name == "annotation_queue":
+        return validate_queue_id(value) if isinstance(value, str) and value else None
     if name in ("span_name", "query"):
         return value or None
     return value
@@ -1219,10 +1253,12 @@ def _frozen_pull_values(dataset: DatasetDir) -> dict[str, Any] | None:
         "tag": [f"{key}:{value}" for key, value in sorted(tags.items())]
         if isinstance(tags, dict) and tags
         else None,
+        "annotation_queue": source.get("annotation_queue"),
         "from_": expr("from_expr", "from", DEFAULT_FROM),
         "to": expr("to_expr", "to", DEFAULT_TO),
         "reasoning": source.get("reasoning", "omit"),
         "include_errors": bool(source.get("include_errors", False)),
+        "include_annotations": bool(source.get("include_annotations", False)),
         "sample": source.get("sample", "first"),
         "max_rows_per_trace": source.get("max_rows_per_trace"),
         "seed": split.seed,
@@ -1428,21 +1464,25 @@ def _read_label_file(path: Path, *, at: datetime) -> list[Label]:
 
 def _pull_options(
     *,
-    ml_app: str,
+    ml_app: str | None,
     span_name: str | None,
     query: str | None,
     tags: Sequence[str] | None,
+    annotation_queue: str | None,
     from_: str,
     to: str,
     target_count: int,
     max_candidates: int,
     reasoning: ReasoningMode,
     include_errors: bool,
+    include_annotations: bool,
     sample: SampleMode,
     max_rows_per_trace: int | None,
 ) -> PullOptions:
-    if not ml_app.strip():
+    if ml_app is not None and not ml_app.strip():
         raise UsageError("--ml-app must not be empty")
+    if ml_app is None and annotation_queue is None:
+        raise UsageError("pass --ml-app or --annotation-queue")
     span_query = SpanQuery(
         ml_app=ml_app,
         span_name=span_name or None,
@@ -1455,6 +1495,8 @@ def _pull_options(
         span_query,
         reasoning=reasoning,
         include_errors=include_errors,
+        include_annotations=include_annotations,
+        annotation_queue=annotation_queue,
         target_count=target_count,
         max_candidates=max_candidates,
         max_rows_per_trace=max_rows_per_trace,
@@ -1542,10 +1584,24 @@ def _collection_warnings(collection: Collection, options: PullOptions) -> list[s
         return warnings
     anew = " in a new directory (this one froze them)"
     if not collection.spans:
-        warnings.append(
-            "no LLM spans matched; check --ml-app, --span-name, --query, --tag and the time "
-            f"range (--from, --to){anew}"
-        )
+        qa = collection.queue_annotations
+        if qa is not None and qa.trace_ids:
+            warnings.append(
+                f"annotation queue {qa.queue_id!r} has "
+                f"{counted(len(qa.trace_ids), 'annotated trace')}, but no LLM spans matched in "
+                "this time window; widen --from or check --ml-app, --span-name, --query and "
+                f"--tag{anew}"
+            )
+        elif qa is not None:
+            warnings.append(
+                f"annotation queue {qa.queue_id!r} has no annotated traces; annotate traces in "
+                f"the queue or pass another --annotation-queue{anew}"
+            )
+        else:
+            warnings.append(
+                "no LLM spans matched; check --ml-app, --span-name, --query, --tag and the time "
+                f"range (--from, --to){anew}"
+            )
     elif collection.counted < options.target_count:
         if collection.stopped == "max_candidates":
             warnings.append(
@@ -1559,6 +1615,19 @@ def _collection_warnings(collection: Collection, options: PullOptions) -> list[s
                 f"fewer than --target-count {options.target_count}; widen the filter or the "
                 f"time range{anew} for more"
             )
+    if (
+        (qa := collection.queue_annotations) is not None
+        and qa.trace_ids
+        and collection.spans > 0
+        and collection.stopped == "exhausted"
+        and collection.traces < len(qa.trace_ids)
+    ):
+        missing = len(qa.trace_ids) - collection.traces
+        warnings.append(
+            f"{missing} of {counted(len(qa.trace_ids), 'annotated trace')} in annotation "
+            f"queue {qa.queue_id!r} had no matching LLM spans in this time window; widen "
+            f"--from or check --ml-app, --span-name, --query and --tag{anew}"
+        )
     if options.sample == "random" and collection.stopped == "max_candidates":
         warnings.append(
             f"--sample random covers only the first --max-candidates {options.max_candidates} "
@@ -1581,6 +1650,23 @@ def _collection_warnings(collection: Collection, options: PullOptions) -> list[s
             f"{unreadable} spans could not be read and were skipped (excluded as unreadable_span)"
         )
     return warnings
+
+
+def _annotation_pull_fields(collection: Collection, options: PullOptions) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    if options.include_annotations:
+        fields["annotated_rows"] = collection.annotated_rows
+        fields["annotated_traces"] = collection.annotated_traces
+    if collection.queue_annotations is not None:
+        qa = collection.queue_annotations
+        fields["annotation_queue"] = {
+            "id": qa.queue_id,
+            "name": qa.queue_name,
+            "annotated_traces": len(qa.trace_ids),
+            "unannotated_traces": qa.unannotated_traces,
+            "non_trace_interactions": qa.non_trace_interactions,
+        }
+    return fields
 
 
 def _spread(rows: Sequence[TrainingRow]) -> dict[str, int]:

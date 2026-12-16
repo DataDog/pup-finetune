@@ -247,3 +247,40 @@ def test_a_refetch_keeps_the_record_of_a_row_dropped_in_review(
     refetched = json.loads((target / PUSH_FILE).read_text())
     assert refetched["record_ids"] == receipt["record_ids"]
     assert dropped in refetched["record_ids"]
+
+
+def test_push_and_fetch_round_trip_preserves_source_annotations(
+    api: FakeDatasetsApi, tmp_path: Path
+) -> None:
+    annotations = [
+        {
+            "id": "ann-1",
+            "interaction_id": "int-1",
+            "queue_name": "Review Queue",
+            "labels": {"quality": {"value": ["Good"], "assessment": "pass"}},
+        }
+    ]
+    rows_file = tmp_path / "annotated.jsonl"
+    rows_file.write_text(
+        json.dumps(
+            {
+                "id": "row-ann-1",
+                "messages": [
+                    {"role": "user", "content": "Summarize"},
+                    {"role": "assistant", "content": "Done."},
+                ],
+                "source": {"trace_id": "trace-ann-1", "annotations": annotations},
+            }
+        )
+        + "\n"
+    )
+    source = tmp_path / "source"
+    assert invoke("import", str(source), "--file", str(rows_file)).exit_code == 0
+    pushed = invoke("push", str(source), "--name", "ann-ds", "--project", PROJECT, "--confirm")
+    assert pushed.exit_code == 0, pushed.stderr
+
+    target = tmp_path / "fetched"
+    fetched = invoke("fetch", str(target), "--project", PROJECT, "--name", "ann-ds")
+    assert fetched.exit_code == 0, fetched.stderr
+    assert output(fetched)["pipeline"]["push"]["status"] == "pushed"
+    assert rows(target)["row-ann-1"]["source"]["annotations"] == annotations

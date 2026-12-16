@@ -109,16 +109,24 @@ def _row_data(record: DatasetRecord) -> dict[str, Any] | None:
         return None
     tools = given.get("tools") if isinstance(given, Mapping) else None
     metadata = record.metadata
+    source: dict[str, Any] = {
+        "trace_id": _text(metadata.get("trace_id")),
+        "span_id": _text(metadata.get("span_id")),
+        "ml_app": _text(metadata.get("ml_app")),
+        "model_name": _text(metadata.get("source_model")),
+    }
+    annotations = metadata.get("annotations")
+    if (
+        isinstance(annotations, list)
+        and annotations
+        and all(isinstance(item, dict) for item in annotations)
+    ):
+        source["annotations"] = annotations
     return {
         "id": _text(metadata.get("row_id")) or record.id,
         "messages": [*messages, dict(answer)],
         "tools": tools if isinstance(tools, list) else [],
-        "source": {
-            "trace_id": _text(metadata.get("trace_id")),
-            "span_id": _text(metadata.get("span_id")),
-            "ml_app": _text(metadata.get("ml_app")),
-            "model_name": _text(metadata.get("source_model")),
-        },
+        "source": source,
     }
 
 

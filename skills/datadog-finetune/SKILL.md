@@ -122,15 +122,15 @@ user. Filter on a verified one with `--query '@evaluation.<NAME>.value:true'`. W
 verified signal, say so: the review (step 3) is then the quality signal; a filter is not.
 
 Agree on the goal before you curate: what the tuned model must get right; when the app makes
-a rare, valuable decision (say, recommending a change), which mistake costs more: a wrong one
-(optimize precision), a missed one (recall), or both alike (F1); and whether cost or latency
-drives this. Agree how to read that decision from an answer (a tool called, an output field's
-value) and the bar to reach; do not switch metrics after seeing results. This decides
-rebalancing (step 4) and the recipe kept (step 6). The filter's flags, for `dataset pull`:
+a rare, valuable decision, which mistake costs more (precision, recall, or F1); whether cost
+or latency drives it; how to read that decision from an answer; and the bar to reach (never
+switch metrics later). This decides rebalancing (step 4) and the recipe kept (step 6). The
+filter's flags, for `dataset pull`:
 
 | Flag | Selects |
 | --- | --- |
-| `--ml-app <ML_APP>` | The application (required on the first pull). |
+| `--ml-app <ML_APP>` | The application (required on first pull unless `--annotation-queue` is set). |
+| `--annotation-queue <QUEUE_ID>`, `--include-annotations` | Fetch human trace annotations; `--annotation-queue` pulls only traces annotated in that queue. |
 | `--span-name chat` | Only spans with that name. |
 | `--tag env:prod` | Only spans with that tag. Repeated tags AND together; one value per key. |
 | `--query '<QUERY>'` | Only spans matching a search query, passed to Datadog as written. |

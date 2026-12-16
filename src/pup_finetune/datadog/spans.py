@@ -399,6 +399,7 @@ class SpanQuery:
     span_name: str | None = None
     query: str | None = None
     tags: Mapping[str, str] = field(default_factory=dict)
+    trace_ids: tuple[str, ...] = ()
     from_: TimeBound = None
     to: TimeBound = None
     span_kind: str = "llm"
@@ -413,7 +414,14 @@ class SpanQuery:
         for bound in (self.from_, self.to):
             if isinstance(bound, str) and is_relative_time(bound):
                 _relative_offset_ms(bound)
+        if isinstance(self.trace_ids, str):
+            raise TypeError("trace_ids must be a sequence of trace ids, not a string")
         object.__setattr__(self, "tags", dict(self.tags))
+        object.__setattr__(
+            self,
+            "trace_ids",
+            tuple(dict.fromkeys(tid.strip() for tid in self.trace_ids if tid.strip())),
+        )
 
     @property
     def is_relative(self) -> bool:
@@ -438,10 +446,11 @@ class SpanQuery:
             "span_name": self.span_name,
             "query": self.query,
             "tags": dict(sorted(self.tags.items())),
+            "trace_ids": list(self.trace_ids),
             "from": self.from_,
             "to": self.to,
         }
-        return {key: value for key, value in candidates.items() if value not in (None, "", {})}
+        return {key: value for key, value in candidates.items() if value not in (None, "", {}, [])}
 
     def settings(self) -> dict[str, Any]:
         """What selects the spans, as a stable mapping to freeze in a dataset's settings.
@@ -480,11 +489,18 @@ def _wire_filter(filter_: dict[str, Any]) -> dict[str, Any]:
     wire = {
         key: str(value) if key in ("from", "to") and isinstance(value, int) else value
         for key, value in filter_.items()
+        if key != "trace_ids"
     }
-    if "query" in wire:
+    trace_ids = filter_.get("trace_ids")
+    if "query" in wire or trace_ids:
         terms = [f"{name}:{_quoted(wire[key])}" for key, name in _QUERY_TERMS if key in wire]
         terms += [f"{key}:{_quoted(value)}" for key, value in filter_.get("tags", {}).items()]
-        wire["query"] = " ".join([*terms, f"({wire['query']})"])
+        if trace_ids:
+            joined = " OR ".join(_quoted(str(tid)) for tid in trace_ids)
+            terms.append(f"@trace_id:({joined})")
+        if "query" in wire:
+            terms.append(f"({wire['query']})")
+        wire["query"] = " ".join(terms)
     return wire
 
 
@@ -686,7 +702,7 @@ def _pages(
     followed: set[str | None] = {None}
     account: Account = {}
     if cache_dir is not None:
-        account = _account(pup)
+        account = current_account(pup)
         make_private_dir(cache_dir)
         cursor = _read_cursor(cache_dir, query_hash, account)
         for number in range(1, cursor.pages + 1):
@@ -796,7 +812,7 @@ Account = dict[str, str | None]
 """The Datadog ``site`` and ``org`` an export reads from, and the ``org_id`` when unnamed."""
 
 
-def _account(pup: Pup) -> Account:
+def current_account(pup: Pup) -> Account:
     """The site and org pup is logged in to; :class:`ExternalError` when it is not.
 
     pup's default session reports no org name, so ``org`` alone would not tell two orgs on
@@ -820,6 +836,27 @@ def _describe_account(account: object) -> str:
     if account.get("org") is None and account.get("org_id"):
         return f"site {site}, org id {account['org_id']}"
     return f"site {site}, org {account.get('org') or '?'}"
+
+
+def check_cache_account(
+    cache_dir: Path, recorded: object, account: Account, *, what: str = "spans"
+) -> None:
+    """Raise :class:`SettingsConflict` when a cache's ``recorded`` account differs from ``account``."""
+    if recorded != account:
+        unidentified = (
+            isinstance(recorded, Mapping)
+            and recorded.get("org") is None
+            and not recorded.get("org_id")
+        )
+        raise SettingsConflict(
+            f"{cache_dir} holds {what} exported from {_describe_account(recorded)}, "
+            f"but pup is logged in to {_describe_account(account)}",
+            hint=(
+                "the cache does not record which org it came from; use a new directory"
+                if unidentified
+                else "use a new directory, or log pup in to the account the cache came from"
+            ),
+        )
 
 
 def _read_cursor(cache_dir: Path, query_hash: str, account: Account) -> _Cursor:
@@ -848,22 +885,7 @@ def _read_cursor(cache_dir: Path, query_hash: str, account: Account) -> _Cursor:
             f"{cache_dir} holds spans exported for a different query",
             hint="use a new directory, or delete this one to export from the start",
         )
-    recorded = data.get("account")
-    if recorded != account:
-        unidentified = (
-            isinstance(recorded, Mapping)
-            and recorded.get("org") is None
-            and not recorded.get("org_id")
-        )
-        raise SettingsConflict(
-            f"{cache_dir} holds spans exported from {_describe_account(recorded)}, "
-            f"but pup is logged in to {_describe_account(account)}",
-            hint=(
-                "the cache does not record which org it came from; use a new directory"
-                if unidentified
-                else "use a new directory, or log pup in to the account the cache came from"
-            ),
-        )
+    check_cache_account(cache_dir, data.get("account"), account)
     return _Cursor(next_cursor=next_cursor, pages=pages, done=done)
 
 

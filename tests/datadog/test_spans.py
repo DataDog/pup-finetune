@@ -136,6 +136,35 @@ def test_a_query_carries_the_other_filters_since_the_api_ignores_them_then() -> 
     assert "query" not in SpanQuery(ml_app="app").request_body()["data"]["attributes"]["filter"]
 
 
+def test_trace_ids_fold_into_wire_query_and_omit_when_empty() -> None:
+    empty = SpanQuery(ml_app="app")
+    assert "trace_ids" not in empty.to_filter()
+    assert SpanQuery(ml_app="app", trace_ids=("", "  ")).settings() == empty.settings()
+
+    only_traces = SpanQuery(trace_ids=("t1", " t2 ", "t1"))
+    assert only_traces.trace_ids == ("t1", "t2")
+    assert only_traces.to_filter()["trace_ids"] == ["t1", "t2"]
+    wire = only_traces.request_body()["data"]["attributes"]["filter"]
+    assert "trace_ids" not in wire
+    assert wire["query"] == '@meta.span.kind:"llm" @trace_id:("t1" OR "t2")'
+
+    combined = SpanQuery(
+        ml_app="app",
+        span_name="chat",
+        query="@status:ok",
+        tags={"env": "prod"},
+        trace_ids=("t1", 't"2'),
+    )
+    wire_combined = combined.request_body()["data"]["attributes"]["filter"]
+    assert "trace_ids" not in wire_combined
+    assert wire_combined["query"] == (
+        '@ml_app:"app" @meta.span.kind:"llm" @name:"chat" env:"prod" '
+        '@trace_id:("t1" OR "t\\"2") (@status:ok)'
+    )
+    with pytest.raises(TypeError, match="not a string"):
+        SpanQuery(trace_ids="t1")  # type: ignore[arg-type]
+
+
 def test_filter_leaves_out_unset_fields() -> None:
     assert SpanQuery().to_filter() == {"span_kind": "llm"}
     assert SpanQuery(from_=1767225600000, tags={}).to_filter() == {
